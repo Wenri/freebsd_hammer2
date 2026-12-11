@@ -73,7 +73,7 @@ static int hammer2_supported_version = HAMMER2_VOL_VERSION_DEFAULT;
 int hammer2_cluster_meta_read = 1; /* for physical read-ahead */
 int hammer2_cluster_data_read = 4; /* for physical read-ahead */
 int hammer2_cluster_write; /* for physical write clustering */
-int hammer2_dedup_enable = 1;
+int hammer2_dedup_enable = 0;	/* vfs.hammer2.dedup_enable turns it on */
 int hammer2_count_inode_allocated;
 int hammer2_count_chain_allocated;
 int hammer2_count_chain_modified;
