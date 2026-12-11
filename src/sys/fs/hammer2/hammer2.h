@@ -1073,6 +1073,7 @@ int hammer2_checkpath(const hammer2_inode_t *, hammer2_inode_t *);
 void hammer2_io_hash_init(hammer2_dev_t *);
 void hammer2_io_hash_destroy(hammer2_dev_t *);
 hammer2_io_t *hammer2_io_getblk(hammer2_dev_t *, int, hammer2_off_t, int, int);
+void hammer2_io_ref(hammer2_io_t *);
 void hammer2_io_putblk(hammer2_io_t **);
 void hammer2_io_hash_cleanup_all(hammer2_dev_t *);
 char *hammer2_io_data(hammer2_io_t *, hammer2_off_t);
@@ -1259,7 +1260,7 @@ hammer2_xop_gdata(hammer2_xop_head_t *xop)
 	if (focus->dio) {
 		hammer2_mtx_sh(&focus->diolk);
 		if ((xop->focus_dio = focus->dio) != NULL)
-			atomic_add_32(&xop->focus_dio->refs, 1);
+			hammer2_io_ref(xop->focus_dio);
 		data = focus->data;
 		hammer2_mtx_unlock(&focus->diolk);
 	} else {

@@ -281,11 +281,52 @@ hammer2_io_getblk(hammer2_dev_t *hmp, int btype, hammer2_off_t lbase, int lsize,
 }
 
 /*
- * Release our ref on *diop.
- * On the 1->0 transition we clear DIO_GOOD and dispose of dio->bp.
+ * A second ref, a dirty mark or a put on a dio whose count is zero: the count
+ * ran short before this, and whoever lost the ref has used a buffer already
+ * released.  Never silently.
+ */
+static void
+hammer2_io_noref(hammer2_io_t *dio, const char *what)
+{
+	static struct timeval lasttime;
+	static int curpps;
+
+	hammer2_mtx_assert_ex(&dio->lock);
+
+	if (ppsratecheck(&lasttime, &curpps, 1)) {
+		hprintf("dio %016llx has no ref: %s\n",
+		    (long long)dio->pbase, what);
+		print_backtrace();
+	}
+}
+
+/*
+ * Add a ref to a dio the caller already holds one on (a chain's, for the
+ * frontend's own use of its data: hammer2_xop_gdata()).
+ *
+ * dio->refs, count and flags, changes under dio->lock only: getblk and putblk
+ * update it in plain load and store there, and an atomic op outside the lock
+ * that lands between the two is overwritten.
  */
 void
-hammer2_io_putblk(hammer2_io_t **diop)
+hammer2_io_ref(hammer2_io_t *dio)
+{
+	hammer2_mtx_ex(&dio->lock);
+	if ((dio->refs & HAMMER2_DIO_MASK) == 0) {
+		/* Counted as the hash lookup counts a dio it takes off zero. */
+		hammer2_io_noref(dio, "second ref");
+		atomic_add_int(&dio->hmp->iofree_count, -1);
+	}
+	dio->refs++;
+	hammer2_mtx_unlock(&dio->lock);
+}
+
+/*
+ * Release our ref on *diop, after setting flags (DIO_DIRTY, DIO_FLUSH) on it.
+ * On the 1->0 transition we clear DIO_GOOD and dispose of dio->bp.
+ */
+static void
+hammer2_io_putblk_flags(hammer2_io_t **diop, uint32_t flags)
 {
 	hammer2_dev_t *hmp;
 	hammer2_io_t *dio;
@@ -299,10 +340,13 @@ hammer2_io_putblk(hammer2_io_t **diop)
 
 	hammer2_mtx_ex(&dio->lock);
 	if ((dio->refs & HAMMER2_DIO_MASK) == 0) {
+		hammer2_io_noref(dio, (flags & HAMMER2_DIO_DIRTY) ?
+		    "put of a modified buffer" : "put");
 		hammer2_mtx_unlock(&dio->lock);
-		return; /* lost race */
+		return;
 	}
 	hammer2_assert_io_refs(dio);
+	dio->refs |= flags;
 
 	/*
 	 * Drop refs.
@@ -395,6 +439,12 @@ hammer2_io_putblk(hammer2_io_t **diop)
 	hammer2_mtx_unlock(&hmp->iohash_lock);
 }
 
+void
+hammer2_io_putblk(hammer2_io_t **diop)
+{
+	hammer2_io_putblk_flags(diop, 0);
+}
+
 char *
 hammer2_io_data(hammer2_io_t *dio, hammer2_off_t lbase)
 {
@@ -447,22 +497,19 @@ hammer2_io_getquick(hammer2_dev_t *hmp, off_t lbase, int lsize)
 void
 hammer2_io_bawrite(hammer2_io_t **diop)
 {
-	atomic_set_32(&(*diop)->refs, HAMMER2_DIO_DIRTY | HAMMER2_DIO_FLUSH);
-	hammer2_io_putblk(diop);
+	hammer2_io_putblk_flags(diop, HAMMER2_DIO_DIRTY | HAMMER2_DIO_FLUSH);
 }
 
 void
 hammer2_io_bdwrite(hammer2_io_t **diop)
 {
-	atomic_set_32(&(*diop)->refs, HAMMER2_DIO_DIRTY);
-	hammer2_io_putblk(diop);
+	hammer2_io_putblk_flags(diop, HAMMER2_DIO_DIRTY);
 }
 
 int
 hammer2_io_bwrite(hammer2_io_t **diop)
 {
-	atomic_set_32(&(*diop)->refs, HAMMER2_DIO_DIRTY | HAMMER2_DIO_FLUSH);
-	hammer2_io_putblk(diop);
+	hammer2_io_putblk_flags(diop, HAMMER2_DIO_DIRTY | HAMMER2_DIO_FLUSH);
 
 	return (0); /* XXX */
 }
@@ -470,7 +517,12 @@ hammer2_io_bwrite(hammer2_io_t **diop)
 void
 hammer2_io_setdirty(hammer2_io_t *dio)
 {
-	atomic_set_32(&dio->refs, HAMMER2_DIO_DIRTY);
+	hammer2_mtx_ex(&dio->lock);
+	if ((dio->refs & HAMMER2_DIO_MASK) == 0)
+		hammer2_io_noref(dio, "dirty mark");
+	else
+		dio->refs |= HAMMER2_DIO_DIRTY;
+	hammer2_mtx_unlock(&dio->lock);
 }
 
 void
@@ -605,7 +657,24 @@ hammer2_io_hash_cleanup(hammer2_dev_t *hmp, int dio_limit)
 				diop = &dio->next;
 				continue;
 			}
-			KKASSERT(dio->bp == NULL);
+			/*
+			 * The count is zero from the moment the last put
+			 * drops it, and that put still holds the dio's lock
+			 * while it disposes of the buffer: such a dio is not
+			 * free yet.  With the lock in hand nobody is in it,
+			 * and with the hash locked nobody gets to it again.
+			 */
+			if (hammer2_mtx_ex_try(&dio->lock) != 0) {
+				diop = &dio->next;
+				continue;
+			}
+			if ((dio->refs & HAMMER2_DIO_MASK) != 0 ||
+			    dio->bp != NULL) {
+				hammer2_mtx_unlock(&dio->lock);
+				diop = &dio->next;
+				continue;
+			}
+			hammer2_mtx_unlock(&dio->lock);
 			*diop = dio->next;
 			dio->next = NULL;
 			*cleanapp = dio;
