@@ -1548,7 +1548,8 @@ hammer2_chain_modify(hammer2_chain_t *chain, hammer2_tid_t mtid,
 			    (long long)chain->bref.data_off);
 			chain->error = HAMMER2_ERROR_EIO;
 			hammer2_io_brelse(&dio);
-			hammer2_io_brelse(&chain->dio);
+			if (chain->dio)
+				hammer2_io_brelse(&chain->dio);
 			chain->data = NULL;
 			break;
 		}
