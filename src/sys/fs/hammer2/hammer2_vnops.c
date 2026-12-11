@@ -53,6 +53,23 @@
 static void hammer2_truncate_file(hammer2_inode_t *, hammer2_key_t);
 static void hammer2_extend_file(hammer2_inode_t *, hammer2_key_t, int);
 
+/*
+ * Update directory mtime/ctime after a successful operation.
+ *
+ * hammer2_inode_modify() is MPSAFE w/a shared lock, so we allow the
+ * meta.mtime update SMP race.
+ */
+static void
+hammer2_update_dir_mtime(hammer2_inode_t *dip)
+{
+	uint64_t mtime;
+
+	hammer2_update_time(&mtime);
+	hammer2_inode_modify(dip);
+	dip->meta.mtime = mtime;
+	dip->meta.ctime = mtime;
+}
+
 static int
 hammer2_inactive(struct vop_inactive_args *ap)
 {
@@ -1470,7 +1487,6 @@ hammer2_mknod(struct vop_mknod_args *ap)
 	struct vnode *vp;
 	hammer2_inode_t *dip = VTOI(dvp), *nip;
 	hammer2_tid_t inum;
-	uint64_t mtime;
 	int error;
 
 	if (dip->pmp->rdonly || (dip->pmp->flags & HAMMER2_PMPF_EMERG))
@@ -1513,19 +1529,8 @@ hammer2_mknod(struct vop_mknod_args *ap)
 		hammer2_inode_unlock(nip);
 	}
 
-	/*
-	 * Update dip's mtime.
-	 * We can use a shared inode lock and allow the meta.mtime update
-	 * SMP race.  hammer2_inode_modify() is MPSAFE w/a shared lock.
-	 */
-	if (error == 0) {
-		/*hammer2_inode_lock(dip, HAMMER2_RESOLVE_SHARED);*/
-		hammer2_update_time(&mtime);
-		hammer2_inode_modify(dip);
-		dip->meta.mtime = mtime;
-		dip->meta.ctime = mtime;
-		/*hammer2_inode_unlock(dip);*/
-	}
+	if (error == 0)
+		hammer2_update_dir_mtime(dip);
 	hammer2_inode_unlock(dip);
 	hammer2_trans_done(dip->pmp, HAMMER2_TRANS_SIDEQ);
 
@@ -1540,7 +1545,6 @@ hammer2_mkdir(struct vop_mkdir_args *ap)
 	struct vnode *vp;
 	hammer2_inode_t *dip = VTOI(dvp), *nip;
 	hammer2_tid_t inum;
-	uint64_t mtime;
 	int error;
 
 	if ((nlink_t)dip->meta.nlinks >= HAMMER2_LINK_MAX)
@@ -1586,20 +1590,10 @@ hammer2_mkdir(struct vop_mkdir_args *ap)
 		hammer2_inode_unlock(nip);
 	}
 
-	/*
-	 * Update dip's mtime.
-	 * We can use a shared inode lock and allow the meta.mtime update
-	 * SMP race.  hammer2_inode_modify() is MPSAFE w/a shared lock.
-	 */
 	if (error == 0) {
-		/*hammer2_inode_lock(dip, HAMMER2_RESOLVE_SHARED);*/
-		hammer2_update_time(&mtime);
-		hammer2_inode_modify(dip);
-		dip->meta.mtime = mtime;
-		dip->meta.ctime = mtime;
+		hammer2_update_dir_mtime(dip);
 		if (dip->meta.nlinks != 1)
 			++dip->meta.nlinks;
-		/*hammer2_inode_unlock(dip);*/
 	}
 	hammer2_inode_unlock(dip);
 	hammer2_trans_done(dip->pmp, HAMMER2_TRANS_SIDEQ);
@@ -1615,7 +1609,6 @@ hammer2_create(struct vop_create_args *ap)
 	struct vnode *vp;
 	hammer2_inode_t *dip = VTOI(dvp), *nip;
 	hammer2_tid_t inum;
-	uint64_t mtime;
 	int error;
 
 	if (dip->pmp->rdonly || (dip->pmp->flags & HAMMER2_PMPF_EMERG))
@@ -1658,19 +1651,8 @@ hammer2_create(struct vop_create_args *ap)
 		hammer2_inode_unlock(nip);
 	}
 
-	/*
-	 * Update dip's mtime.
-	 * We can use a shared inode lock and allow the meta.mtime update
-	 * SMP race.  hammer2_inode_modify() is MPSAFE w/a shared lock.
-	 */
-	if (error == 0) {
-		/*hammer2_inode_lock(dip, HAMMER2_RESOLVE_SHARED);*/
-		hammer2_update_time(&mtime);
-		hammer2_inode_modify(dip);
-		dip->meta.mtime = mtime;
-		dip->meta.ctime = mtime;
-		/*hammer2_inode_unlock(dip);*/
-	}
+	if (error == 0)
+		hammer2_update_dir_mtime(dip);
 	hammer2_inode_unlock(dip);
 	hammer2_trans_done(dip->pmp, HAMMER2_TRANS_SIDEQ);
 
@@ -1689,7 +1671,6 @@ hammer2_rmdir(struct vop_rmdir_args *ap)
 	hammer2_inode_t *dip = VTOI(dvp);
 	hammer2_inode_t *ip = VTOI(vp);
 	hammer2_xop_unlink_t *xop;
-	uint64_t mtime;
 	int error;
 
 	/* No rmdir "." please. */
@@ -1734,20 +1715,10 @@ hammer2_rmdir(struct vop_rmdir_args *ap)
 		hammer2_xop_retire(&xop->head, HAMMER2_XOPMASK_VOP);
 	}
 
-	/*
-	 * Update dip's mtime.
-	 * We can use a shared inode lock and allow the meta.mtime update
-	 * SMP race.  hammer2_inode_modify() is MPSAFE w/a shared lock.
-	 */
 	if (error == 0) {
-		/*hammer2_inode_lock(dip, HAMMER2_RESOLVE_SHARED);*/
-		hammer2_update_time(&mtime);
-		hammer2_inode_modify(dip);
-		dip->meta.mtime = mtime;
-		dip->meta.ctime = mtime;
+		hammer2_update_dir_mtime(dip);
 		if (dip->meta.nlinks != 1)
 			--dip->meta.nlinks;
-		/*hammer2_inode_unlock(dip);*/
 	}
 	hammer2_inode_unlock(dip);
 	hammer2_trans_done(dip->pmp, HAMMER2_TRANS_SIDEQ);
@@ -1767,7 +1738,6 @@ hammer2_remove(struct vop_remove_args *ap)
 	hammer2_inode_t *dip = VTOI(dvp);
 	hammer2_inode_t *ip = VTOI(vp);
 	hammer2_xop_unlink_t *xop;
-	uint64_t mtime;
 	int error;
 
 	if ((ip->meta.uflags & (NOUNLINK | IMMUTABLE | APPEND)) ||
@@ -1808,19 +1778,8 @@ hammer2_remove(struct vop_remove_args *ap)
 		hammer2_xop_retire(&xop->head, HAMMER2_XOPMASK_VOP);
 	}
 
-	/*
-	 * Update dip's mtime.
-	 * We can use a shared inode lock and allow the meta.mtime update
-	 * SMP race.  hammer2_inode_modify() is MPSAFE w/a shared lock.
-	 */
-	if (error == 0) {
-		/*hammer2_inode_lock(dip, HAMMER2_RESOLVE_SHARED);*/
-		hammer2_update_time(&mtime);
-		hammer2_inode_modify(dip);
-		dip->meta.mtime = mtime;
-		dip->meta.ctime = mtime;
-		/*hammer2_inode_unlock(dip);*/
-	}
+	if (error == 0)
+		hammer2_update_dir_mtime(dip);
 	hammer2_inode_unlock(dip);
 	hammer2_trans_done(dip->pmp, HAMMER2_TRANS_SIDEQ);
 
@@ -2369,7 +2328,6 @@ hammer2_symlink(struct vop_symlink_args *ap)
 	struct iovec aiov;
 	hammer2_inode_t *dip = VTOI(dvp), *nip;
 	hammer2_tid_t inum;
-	uint64_t mtime;
 	int error;
 
 	if (dip->pmp->rdonly || (dip->pmp->flags & HAMMER2_PMPF_EMERG))
@@ -2433,19 +2391,8 @@ hammer2_symlink(struct vop_symlink_args *ap)
 		error = hammer2_write_file(nip, &auio, IO_APPEND, NULL);
 	}
 
-	/*
-	 * Update dip's mtime.
-	 * We can use a shared inode lock and allow the meta.mtime update
-	 * SMP race.  hammer2_inode_modify() is MPSAFE w/a shared lock.
-	 */
-	if (error == 0) {
-		/*hammer2_inode_lock(dip, HAMMER2_RESOLVE_SHARED);*/
-		hammer2_update_time(&mtime);
-		hammer2_inode_modify(dip);
-		dip->meta.mtime = mtime;
-		dip->meta.ctime = mtime;
-		/*hammer2_inode_unlock(dip);*/
-	}
+	if (error == 0)
+		hammer2_update_dir_mtime(dip);
 	hammer2_inode_unlock(dip);
 	hammer2_trans_done(dip->pmp, HAMMER2_TRANS_SIDEQ);
 
