@@ -4659,6 +4659,8 @@ static int
 hammer2_chain_testcheck(const hammer2_chain_t *chain, void *bdata)
 {
 	static int count = 0;
+	hammer2_io_t *dio;
+	struct buf *bp;
 	int r = 0;
 
 	if (chain->flags & HAMMER2_CHAIN_NOTTESTED)
@@ -4711,6 +4713,21 @@ hammer2_chain_testcheck(const hammer2_chain_t *chain, void *bdata)
 		    chain->bref.keybits, chain->bref.methods,
 		    (long long)chain->bref.mirror_tid,
 		    (long long)chain->bref.modify_tid, chain->flags);
+		/*
+		 * In-kernel memory information, enough to compare the
+		 * in-kernel buffer against the media.
+		 */
+		dio = chain->dio;
+		bp = dio ? dio->bp : NULL;
+		if (bp)
+			hprintf("        chain %p bdata %p dio %p refs %08x "
+			    "bp %p b_offset %016llx,%ld b_data %p\n",
+			    chain, bdata, dio, dio->refs, bp,
+			    (long long)bp->b_offset, bp->b_bufsize,
+			    bp->b_data);
+		else
+			hprintf("        chain %p bdata %p dio %p bp %p\n",
+			    chain, bdata, dio, bp);
 		count++;
 		if (count >= 1000)
 			hprintf("gave up\n");
