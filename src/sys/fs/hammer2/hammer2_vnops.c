@@ -247,7 +247,10 @@ hammer2_getattr(struct vop_getattr_args *ap)
 	vap->va_nlink = ip->meta.nlinks;
 	vap->va_uid = hammer2_inode_to_uid(ip);
 	vap->va_gid = hammer2_inode_to_gid(ip);
-	vap->va_rdev = NODEV;
+	if (vp->v_type == VCHR || vp->v_type == VBLK)
+		vap->va_rdev = makedev(ip->meta.rmajor, ip->meta.rminor);
+	else
+		vap->va_rdev = NODEV;
 	vap->va_size = ip->meta.size;
 	vap->va_flags = ip->meta.uflags;
 	hammer2_time_to_timespec(ip->meta.ctime, &vap->va_ctime);
