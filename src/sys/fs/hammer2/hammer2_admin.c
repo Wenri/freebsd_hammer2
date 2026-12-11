@@ -257,7 +257,6 @@ hammer2_xop_testset_ipdep(hammer2_inode_t *ip)
 	hammer2_lk_ex(mtx);
 again:
 	if (xop_testset_ipdep(ip, ip->ipdep_idx)) {
-		pmp->flags |= HAMMER2_PMPF_WAITING;
 		hammer2_lkc_sleep(cv, mtx, "h2pmp_xop", 0);
 		goto again;
 	}
@@ -274,12 +273,15 @@ hammer2_xop_unset_ipdep(hammer2_inode_t *ip)
 	mtx = &pmp->xop_lock[ip->ipdep_idx];
 	cv = &pmp->xop_cv[ip->ipdep_idx];
 
+	/*
+	 * Always wake this list's sleepers.  One "somebody waits" bit for
+	 * the whole PFS, set and cleared under 32 different list locks, let
+	 * a retire on another list clear it and wake nobody: the waiter then
+	 * slept in "h2pmp_xop" until some later collision set it again.
+	 */
 	hammer2_lk_ex(mtx);
 	xop_unset_ipdep(ip, ip->ipdep_idx);
-	if (pmp->flags & HAMMER2_PMPF_WAITING) {
-		pmp->flags &= ~HAMMER2_PMPF_WAITING;
-		hammer2_lkc_wakeup(cv);
-	}
+	hammer2_lkc_wakeup(cv);
 	hammer2_lk_unlock(mtx);
 }
 
