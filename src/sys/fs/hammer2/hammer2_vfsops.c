@@ -594,10 +594,18 @@ hammer2_mount(struct mount *mp)
 	if (error)
 		return (EINVAL);
 
-	error = vfs_getopt(opts, "hflags", (void **)&hflagsp, NULL);
-	if (error)
+	/*
+	 * hflags is mount_hammer2(8)'s own. A mount through nmount(2) alone,
+	 * the kernel's root mount (vfs.root.mountfrom) or mount(8) -t hammer2,
+	 * names none: no flags then.
+	 */
+	error = vfs_getopt(opts, "hflags", (void **)&hflagsp, &len);
+	if (error == ENOENT)
+		hflags = 0;
+	else if (error != 0 || len != sizeof(*hflagsp))
 		return (EINVAL);
-	hflags = *hflagsp;
+	else
+		hflags = *hflagsp;
 
 	/* HMNT2_LOCAL is not allowed, it's already broken in DragonFly. */
 	if (hflags & HMNT2_LOCAL) {
