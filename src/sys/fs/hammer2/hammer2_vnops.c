@@ -1239,6 +1239,7 @@ hammer2_extend_file(hammer2_inode_t *ip, hammer2_key_t nsize, int writing)
 		cluster_init_vn(&ip->clusterw);
 }
 
+#ifdef HAMMER2_BMAP_SEEKHOLE
 static int
 hammer2_bmap_impl(struct vop_bmap_args *ap)
 {
@@ -1273,6 +1274,7 @@ hammer2_bmap_impl(struct vop_bmap_args *ap)
 
 	return (error);
 }
+#endif
 
 /*
  * HAMMER2 needs to force VFS to invoke logical vnode strategy
@@ -1281,6 +1283,7 @@ hammer2_bmap_impl(struct vop_bmap_args *ap)
 static int
 hammer2_bmap(struct vop_bmap_args *ap)
 {
+#ifdef HAMMER2_BMAP_SEEKHOLE
 	hammer2_inode_t *ip = VTOI(ap->a_vp);
 
 	/*
@@ -1289,6 +1292,7 @@ hammer2_bmap(struct vop_bmap_args *ap)
 	 */
 	if (ip->in_seek)
 		return (hammer2_bmap_impl(ap));
+#endif
 
 	if (ap->a_bop != NULL)
 		*ap->a_bop = &ap->a_vp->v_bufobj;
@@ -2541,9 +2545,11 @@ hammer2_pathconf(struct vop_pathconf_args *ap)
 	case _PC_NO_TRUNC:
 		*ap->a_retval = 1;
 		break;
+#ifdef HAMMER2_BMAP_SEEKHOLE
 	case _PC_MIN_HOLE_SIZE:
 		*ap->a_retval = vp->v_mount->mnt_stat.f_iosize;
 		break;
+#endif
 	case _PC_PRIO_IO:
 		*ap->a_retval = 0;
 		break;

@@ -1077,6 +1077,34 @@ hammer2_ioctl_volume_list2(hammer2_inode_t *ip, void *data)
 	return (error);
 }
 
+#ifndef HAMMER2_BMAP_SEEKHOLE
+/*
+ * FIOSEEKDATA / FIOSEEKHOLE as a filesystem without hole support answers
+ * them (vop_stdioctl()): data up to the end of the file, the one hole there.
+ */
+static int
+hammer2_ioctl_seek(struct vnode *vp, unsigned long com, off_t *offp)
+{
+	off_t size;
+	int error = 0;
+
+	if (vn_lock(vp, LK_SHARED) != 0)
+		return (EBADF);
+	if (vp->v_type != VREG) {
+		error = ENOTTY;
+	} else {
+		size = VTOI(vp)->meta.size;
+		if (*offp < 0 || *offp >= size)
+			error = ENXIO;
+		else if (com == FIOSEEKHOLE)
+			*offp = size;
+	}
+	VOP_UNLOCK(vp);
+
+	return (error);
+}
+#endif
+
 int
 hammer2_ioctl_impl(struct vnode *vp, unsigned long com, void *data, int fflag,
     struct ucred *cred)
@@ -1132,11 +1160,20 @@ hammer2_ioctl_impl(struct vnode *vp, unsigned long com, void *data, int fflag,
 		break;
 	case FIOSEEKDATA:
 	case FIOSEEKHOLE:
+#ifdef HAMMER2_BMAP_SEEKHOLE
+		/*
+		 * Doesn't work correctly yet: the chains a lookup finds lag
+		 * the logical buffers, so a block just written can still read
+		 * as a hole here, and a copy that trusts it loses the data.
+		 */
 		KKASSERT(ip->in_seek == 0);
 		ip->in_seek = 1;
 		error = vn_bmap_seekhole(vp, com, (off_t *)data, cred);
 		KKASSERT(ip->in_seek == 1);
 		ip->in_seek = 0;
+#else
+		error = hammer2_ioctl_seek(vp, com, (off_t *)data);
+#endif
 		break;
 	default:
 		error = EOPNOTSUPP;
