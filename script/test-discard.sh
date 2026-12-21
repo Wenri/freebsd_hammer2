@@ -83,6 +83,33 @@ remount() {
 	mount_hammer2 "$dev@DATA" "$mnt"
 }
 
+# A mode-000 inode must survive until its last link and open descriptor go.
+unlink_warnings() {
+	messages=$(dmesg) || return 1
+	printf '%s\n' "$messages" | awk -v msg="inum $1 unlinked but not disposed" '
+		index($0, msg) { ++n }
+		END { print n + 0 }
+	'
+}
+echo retained > "$mnt/mode000"
+ln "$mnt/mode000" "$mnt/other-link"
+inum=$(stat -f %i "$mnt/mode000")
+hex=$(printf '%016x' "$inum")
+before=$(unlink_warnings "$hex") || fail "Cannot read kernel log before unlink"
+(
+	exec 3< "$mnt/mode000"
+	chmod 000 "$mnt/mode000"
+	rm -f "$mnt/mode000"
+	[ "$(stat -f '%i %l' "$mnt/other-link")" = "$inum 1" ] ||
+		fail "Unlink lost the remaining hard link"
+	rm -f "$mnt/other-link"
+	[ "$(cat <&3)" = retained ] || fail "Open descriptor lost unlinked data"
+)
+remount
+after=$(unlink_warnings "$hex") || fail "Cannot read kernel log after unlink"
+[ "$after" = "$before" ] ||
+	fail "Mode-000 inode $hex reached reclaim without disposal"
+
 # Make the disabled control cover actual reclamation, including the second pass.
 write_mib control 8
 remount

@@ -76,12 +76,8 @@ hammer2_inactive(struct vop_inactive_args *ap)
 	struct vnode *vp = ap->a_vp;
 	hammer2_inode_t *ip = VTOI(vp);
 
-	/* degenerate case */
-	if (ip->meta.mode == 0) {
-		/*
-		 * If we are done with the inode, reclaim it
-		 * so that it can be reused immediately.
-		 */
+	/* Mode 000 is valid. Only a detached vnode lacks an inode. */
+	if (ip == NULL) {
 		vrecycle(vp);
 		return (0);
 	}
