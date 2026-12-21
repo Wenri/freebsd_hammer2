@@ -51,6 +51,8 @@ typedef struct hammer2_bulkfree_info {
 	hammer2_off_t		sbase; /* sub-loop iteration */
 	hammer2_off_t		sstop;
 	hammer2_bmap_data_t	*bmap;
+	uint64_t		*dmap;	/* candidates in this scan window */
+	int			no_discard;
 	int			depth;
 	long			count_10_00; /* staged->free */
 	long			count_11_10; /* allocated->staged */
@@ -123,7 +125,7 @@ hammer2_bulkfree_scan(hammer2_chain_t *parent,
 	 * cannot safely traverse invalid block tables (we could end up
 	 * in an endless loop or cause a panic).
 	 */
-	if (parent->error & HAMMER2_ERROR_CHECK) {
+	if (parent->error) {
 		error = parent->error;
 		goto done;
 	}
@@ -224,6 +226,7 @@ hammer2_bulkfree_scan(hammer2_chain_t *parent,
 		case HAMMER2_BREF_TYPE_FREEMAP:
 			++info->depth;
 			if (chain->error & HAMMER2_ERROR_CHECK) {
+				info->no_discard = 1;
 				/*
 				 * Cannot safely recurse chains with crc
 				 * errors, even in emergency mode.
@@ -317,11 +320,17 @@ hammer2_bulkfree_scan(hammer2_chain_t *parent,
 				hammer2_chain_lock(chain,
 				    HAMMER2_RESOLVE_ALWAYS |
 				    HAMMER2_RESOLVE_SHARED);
+				rup_error |= chain->error;
 			}
 			--info->depth;
 			break;
 		default:
 			/* Does not recurse. */
+			break;
+		}
+		/* A failed re-read cannot supply the next blockref. */
+		if (parent->error) {
+			error |= parent->error;
 			break;
 		}
 		if (rup_error & HAMMER2_ERROR_ABORTED)
@@ -359,7 +368,7 @@ hammer2_bulkfree_scan(hammer2_chain_t *parent,
 	error |= rup_error;
 
 	/* Report which PFS the errors were encountered in. */
-	if (parent->bref.type == HAMMER2_BREF_TYPE_INODE &&
+	if (parent->data && parent->bref.type == HAMMER2_BREF_TYPE_INODE &&
 	    (parent->bref.flags & HAMMER2_BREF_FLAG_PFSROOT) &&
 	    (error & ~HAMMER2_ERROR_EOF))
 		hprintf("encountered errors %08x while scanning %s\n",
@@ -415,12 +424,12 @@ hammer2_bulkfree_uninit(hammer2_dev_t *hmp)
 
 int
 hammer2_bulkfree_pass(hammer2_dev_t *hmp, hammer2_chain_t *vchain,
-    hammer2_ioc_bulkfree_t *bfi)
+    hammer2_ioc_bulkfree_t *bfi, struct mount *discard_mp)
 {
 	hammer2_bulkfree_info_t cbinfo;
 	hammer2_chain_save_t *save;
 	hammer2_off_t incr;
-	size_t size;
+	size_t size, dsize;
 	int error, allmedia;
 
 	/*
@@ -473,6 +482,9 @@ hammer2_bulkfree_pass(hammer2_dev_t *hmp, hammer2_chain_t *vchain,
 
 	cbinfo.hmp = hmp;
 	cbinfo.bmap = hmalloc(size, M_HAMMER2, M_WAITOK | M_ZERO);
+	dsize = size / sizeof(*cbinfo.bmap) * sizeof(*cbinfo.dmap);
+	if (discard_mp && vchain != &hmp->vchain)
+		cbinfo.dmap = hmalloc(dsize, M_HAMMER2, M_WAITOK);
 	cbinfo.dedup = hmalloc(sizeof(*cbinfo.dedup) * HAMMER2_DEDUP_HEUR_SIZE,
 	    M_HAMMER2, M_WAITOK | M_ZERO);
 
@@ -508,6 +520,8 @@ hammer2_bulkfree_pass(hammer2_dev_t *hmp, hammer2_chain_t *vchain,
 		 * the dedup heuristic too.
 		 */
 		cbinfo_bmap_init(&cbinfo, size);
+		if (cbinfo.dmap)
+			bzero(cbinfo.dmap, dsize);
 		bzero(cbinfo.dedup, sizeof(*cbinfo.dedup) *
 		    HAMMER2_DEDUP_HEUR_SIZE);
 		cbinfo.count_inodes_scanned = 0;
@@ -593,12 +607,19 @@ hammer2_bulkfree_pass(hammer2_dev_t *hmp, hammer2_chain_t *vchain,
 				hprintf("lastdrop refs %d chain_count %d\n",
 				    vchain->refs, vchain->core.chain_count);
 
+			/* CHECK errors permit repair but never authorize TRIM. */
+			if (error)
+				cbinfo.no_discard = 1;
 			error = h2_bulkfree_sync(&cbinfo);
 
 			hammer2_voldata_lock(hmp);
 			hammer2_voldata_modify(hmp);
 			hmp->voldata.allocator_free += cbinfo.adj_free;
 			hammer2_voldata_unlock(hmp);
+			if (error == 0 && cbinfo.dmap && !cbinfo.no_discard &&
+			    !cbinfo.count_00_11 && !cbinfo.count_01_11)
+				hammer2_discard_window(hmp, discard_mp,
+				    cbinfo.sbase, cbinfo.sstop, cbinfo.dmap);
 		}
 
 		/* Cleanup for next loop. */
@@ -607,6 +628,8 @@ hammer2_bulkfree_pass(hammer2_dev_t *hmp, hammer2_chain_t *vchain,
 		cbinfo.sbase = cbinfo.sstop;
 		cbinfo.adj_free = 0;
 	}
+	if (cbinfo.dmap)
+		hfree(cbinfo.dmap, M_HAMMER2, dsize);
 	hfree(cbinfo.bmap, M_HAMMER2, size);
 	hfree(cbinfo.dedup, M_HAMMER2,
 	    sizeof(*cbinfo.dedup) * HAMMER2_DEDUP_HEUR_SIZE);
@@ -717,11 +740,13 @@ h2_bulkfree_callback(hammer2_bulkfree_info_t *cbinfo, hammer2_blockref_t *bref)
 	 * the current freemap range being gathered.
 	 */
 	data_off = bref->data_off & ~HAMMER2_OFF_MASK_RADIX;
+	if (data_off >= cbinfo->hmp->total_size) {
+		cbinfo->no_discard = 1;
+		return (0);
+	}
 	if (data_off < cbinfo->sbase || data_off >= cbinfo->sstop)
 		return (0);
 	if (data_off < cbinfo->hmp->voldata.allocator_beg)
-		return (0);
-	if (data_off >= cbinfo->hmp->total_size)
 		return (0);
 
 	/*
@@ -732,11 +757,16 @@ h2_bulkfree_callback(hammer2_bulkfree_info_t *cbinfo, hammer2_blockref_t *bref)
 	 * it's a problem if it does.  (Or L0 (4MB) for that matter).
 	 */
 	radix = (int)(bref->data_off & HAMMER2_OFF_MASK_RADIX);
-	KKASSERT(radix != 0);
+	if (radix < HAMMER2_RADIX_MIN || radix > HAMMER2_RADIX_MAX)
+		return (HAMMER2_ERROR_BADBREF);
 	bytes = (size_t)1 << radix;
+	if ((data_off & HAMMER2_FREEMAP_BLOCK_MASK) + bytes >
+	    MAX(bytes, HAMMER2_FREEMAP_BLOCK_SIZE))
+		cbinfo->no_discard = 1;
 	class = (bref->type << 8) | HAMMER2_PBUFRADIX;
 
 	if (data_off + bytes > cbinfo->sstop) {
+		cbinfo->no_discard = 1;
 		hprintf("illegal 1GB boundary %016llx %016llx/%d\n",
 		    (long long)bref->data_off, (long long)bref->key,
 		    bref->keybits);
@@ -759,6 +789,7 @@ h2_bulkfree_callback(hammer2_bulkfree_info_t *cbinfo, hammer2_blockref_t *bref)
 	 */
 	data_off &= HAMMER2_FREEMAP_LEVEL0_MASK;
 	if (data_off + bytes > HAMMER2_FREEMAP_LEVEL0_SIZE) {
+		cbinfo->no_discard = 1;
 		hprintf("illegal 4MB boundary %016llx %016llx/%d\n",
 		    (long long)bref->data_off, (long long)bref->key,
 		    bref->keybits);
@@ -897,7 +928,8 @@ h2_bulkfree_sync(hammer2_bulkfree_info_t *cbinfo)
 			if (error) {
 				hprintf("freemap lookup error near %016llx "
 				    "error %d\n",
-				    (long long)data_off, live_chain->error);
+				    (long long)data_off, error);
+				cbinfo->no_discard = 1;
 				break;
 			}
 		}
@@ -908,13 +940,16 @@ h2_bulkfree_sync(hammer2_bulkfree_info_t *cbinfo)
 			 * bmap has any allocated blocks.
 			 */
 			if (bmap->class &&
-			    bmap->avail != HAMMER2_FREEMAP_LEVEL0_SIZE)
+			    bmap->avail != HAMMER2_FREEMAP_LEVEL0_SIZE) {
+				cbinfo->no_discard = 1;
 				hprintf("cannot locate live leaf for allocated "
 				    "data near %016llx\n",
 				    (long long)data_off);
+			}
 			goto next;
 		}
 		if (live_chain->error) {
+			cbinfo->no_discard = 1;
 			hprintf("unable to access freemap near %016llx error "
 			    "%d\n",
 			    (long long)data_off, live_chain->error);
@@ -926,6 +961,13 @@ h2_bulkfree_sync(hammer2_bulkfree_info_t *cbinfo)
 
 		bmapindex = (data_off & HAMMER2_FREEMAP_LEVEL1_MASK) >>
 		    HAMMER2_FREEMAP_LEVEL0_RADIX;
+		if (live_chain->bref.type != HAMMER2_BREF_TYPE_FREEMAP_LEAF ||
+		    live_chain->bref.key != key ||
+		    live_chain->bref.keybits != HAMMER2_FREEMAP_LEVEL1_RADIX ||
+		    live_chain->data == NULL) {
+			error = HAMMER2_ERROR_BADBREF;
+			break;
+		}
 		live = &live_chain->data->bmdata[bmapindex];
 
 		/*
@@ -949,6 +991,7 @@ h2_bulkfree_sync(hammer2_bulkfree_info_t *cbinfo)
 			goto next;
 
 		if (hammer2_chain_modify(live_chain, cbinfo->mtid, 0, 0)) {
+			cbinfo->no_discard = 1;
 			hprintf("unable to modify freemap at %016llx for "
 			    "data-block %016llx error %d\n",
 			    (long long)live_chain->bref.data_off,
@@ -962,6 +1005,10 @@ h2_bulkfree_sync(hammer2_bulkfree_info_t *cbinfo)
 		cbinfo->hmp->freemap_relaxed = 0; /* reset heuristic */
 		live = &live_chain->data->bmdata[bmapindex];
 
+		/* Capture the old state before sync_adjust clears staged bits. */
+		if (cbinfo->dmap && !cbinfo->no_discard)
+			cbinfo->dmap[bmap - cbinfo->bmap] =
+			    hammer2_discard_mask(live, bmap);
 		h2_bulkfree_sync_adjust(cbinfo, data_off, live, bmap,
 		    live_chain->bref.key +
 		    bmapindex * HAMMER2_FREEMAP_LEVEL0_SIZE);
@@ -1018,6 +1065,7 @@ h2_bulkfree_sync_adjust(hammer2_bulkfree_info_t *cbinfo, hammer2_off_t data_off,
 				case 0:	/* 00 */
 					break;
 				case 1:	/* 01 */
+					cbinfo->no_discard = 1;
 					hprintf("cannot transition "
 					    "m=00/l=01\n");
 					break;

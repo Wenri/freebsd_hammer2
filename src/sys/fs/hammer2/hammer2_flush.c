@@ -1127,7 +1127,8 @@ hammer2_xop_inode_flush(hammer2_xop_t *arg, void *scratch, int clindex)
 			 */
 			if (chain->parent)
 				hammer2_chain_setflush(chain->parent);
-			hammer2_flush(chain, xflags);
+			if (hammer2_flush(chain, xflags))
+				atomic_store_rel_int(&hmp->discard_unsafe, 1);
 
 			/* XXX cluster */
 			if (ip == pmp->iroot && pmp != hmp->spmp) {
@@ -1246,10 +1247,12 @@ hammer2_xop_inode_flush(hammer2_xop_t *arg, void *scratch, int clindex)
 		vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
 		fsync_error = VOP_FSYNC(devvp, MNT_WAIT, 0);
 		VOP_UNLOCK(devvp);
-		if (fsync_error || flush_error)
+		if (fsync_error || flush_error) {
+			atomic_store_rel_int(&hmp->discard_unsafe, 1);
 			hprintf("fsync_error %d flush_error 0x%04x "
 			    "device \"%s\"\n",
 			    fsync_error, flush_error, e->path);
+		}
 	}
 
 	/*
@@ -1302,6 +1305,8 @@ hammer2_xop_inode_flush(hammer2_xop_t *arg, void *scratch, int clindex)
 		total_error = flush_error;
 	if (fsync_error)
 		total_error = hammer2_errno_to_error(fsync_error);
+	if (total_error)
+		atomic_store_rel_int(&hmp->discard_unsafe, 1);
 
 	/* spmp trans */
 	hammer2_trans_done(hmp->spmp, HAMMER2_TRANS_ISFLUSH);

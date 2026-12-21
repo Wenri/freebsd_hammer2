@@ -80,6 +80,13 @@ int hammer2_count_chain_modified;
 int hammer2_count_dio_allocated;
 int hammer2_dio_limit = 256;
 int hammer2_bulkfree_tps = 5000;
+int hammer2_discard;
+int hammer2_discard_batch = 256;
+int hammer2_discard_rate = 2048;
+uint64_t hammer2_discard_blocks;
+uint64_t hammer2_discard_cmds;
+uint64_t hammer2_discard_errors;
+uint64_t hammer2_discard_skipped;
 int hammer2_limit_scan_depth;
 int hammer2_limit_saved_chains;
 int hammer2_always_compress;
@@ -112,6 +119,20 @@ SYSCTL_INT(_vfs_hammer2, OID_AUTO, dio_limit, CTLFLAG_RW,
     &hammer2_dio_limit, 0, "Number of dio to keep for reuse");
 SYSCTL_INT(_vfs_hammer2, OID_AUTO, bulkfree_tps, CTLFLAG_RW,
     &hammer2_bulkfree_tps, 0, "Bulkfree maximum scan rate");
+SYSCTL_INT(_vfs_hammer2, OID_AUTO, discard, CTLFLAG_RW,
+    &hammer2_discard, 0, "Discard newly freed blocks during bulkfree");
+SYSCTL_INT(_vfs_hammer2, OID_AUTO, discard_batch, CTLFLAG_RW,
+    &hammer2_discard_batch, 0, "Maximum 64 KiB blocks per delete (1-256)");
+SYSCTL_INT(_vfs_hammer2, OID_AUTO, discard_rate, CTLFLAG_RW,
+    &hammer2_discard_rate, 0, "64 KiB blocks per second per pass (0 unlimited)");
+SYSCTL_U64(_vfs_hammer2, OID_AUTO, discard_blocks, CTLFLAG_RD,
+    &hammer2_discard_blocks, 0, "64 KiB blocks successfully discarded");
+SYSCTL_U64(_vfs_hammer2, OID_AUTO, discard_cmds, CTLFLAG_RD,
+    &hammer2_discard_cmds, 0, "Successful GEOM delete requests");
+SYSCTL_U64(_vfs_hammer2, OID_AUTO, discard_errors, CTLFLAG_RD,
+    &hammer2_discard_errors, 0, "Failed discard barriers or deletes");
+SYSCTL_U64(_vfs_hammer2, OID_AUTO, discard_skipped, CTLFLAG_RD,
+    &hammer2_discard_skipped, 0, "Candidate 64 KiB blocks skipped");
 SYSCTL_INT(_vfs_hammer2, OID_AUTO, limit_scan_depth, CTLFLAG_RW,
     &hammer2_limit_scan_depth, 0, "Bulkfree scan depth limit");
 SYSCTL_INT(_vfs_hammer2, OID_AUTO, limit_saved_chains, CTLFLAG_RW,
@@ -918,7 +939,8 @@ next_hmp:
 			error = hammer2_recovery(hmp);
 			if (error == 0)
 				error |= hammer2_fixup_pfses(hmp);
-			/* XXX do something with error */
+			if (error)
+				atomic_store_rel_int(&hmp->discard_unsafe, 1);
 		}
 
 		/*
@@ -1677,7 +1699,7 @@ hammer2_vfs_sync_pmp(hammer2_pfs_t *pmp, int waitfor __unused)
 	hammer2_depend_t *depend, *depend_next;
 	struct vnode *vp;
 	uint32_t pass2;
-	int error, dorestart;
+	int error, dorestart, failed = 0, i;
 
 	/*
 	 * Move all inodes on sideq to syncq.  This will clear sideq.
@@ -1856,7 +1878,7 @@ restart:
 			if (error) {
 				hprintf("inum %016llx vnode flush failed %d\n",
 				    (long long)ip->meta.inum, error);
-				error = 0; /* XXX */
+				failed = 1;
 			}
 		}
 
@@ -1868,11 +1890,11 @@ restart:
 		if (ip->flags & HAMMER2_INODE_DELETING) {
 			debug_hprintf("inum %016llx destroy\n",
 			    (long long)ip->meta.inum);
-			hammer2_inode_chain_des(ip);
+			failed |= hammer2_inode_chain_des(ip);
 		} else if (ip->flags & HAMMER2_INODE_CREATING) {
 			debug_hprintf("inum %016llx insert\n",
 			    (long long)ip->meta.inum);
-			hammer2_inode_chain_ins(ip);
+			failed |= hammer2_inode_chain_ins(ip);
 		}
 
 		/*
@@ -1892,12 +1914,13 @@ restart:
 		 */
 		debug_hprintf("inum %016llx pinum %016llx chain-sync\n",
 		    (long long)ip->meta.inum, (long long)ip->meta.iparent);
-		hammer2_inode_chain_sync(ip);
+		failed |= hammer2_inode_chain_sync(ip);
 
 		if (ip == pmp->iroot)
-			hammer2_inode_chain_flush(ip, HAMMER2_XOP_INODE_STOP);
+			failed |= hammer2_inode_chain_flush(ip,
+			    HAMMER2_XOP_INODE_STOP);
 		else
-			hammer2_inode_chain_flush(ip,
+			failed |= hammer2_inode_chain_flush(ip,
 			    HAMMER2_XOP_INODE_STOP | HAMMER2_XOP_FSSYNC);
 		if (vp) {
 			if ((ip->flags & (HAMMER2_INODE_MODIFIED |
@@ -1955,8 +1978,8 @@ restart:
 	if ((ip = pmp->iroot) != NULL) {
 		hammer2_inode_ref(ip);
 		hammer2_mtx_ex(&ip->lock);
-		hammer2_inode_chain_sync(ip);
-		hammer2_inode_chain_flush(ip,
+		failed |= hammer2_inode_chain_sync(ip);
+		failed |= hammer2_inode_chain_flush(ip,
 		    HAMMER2_XOP_INODE_STOP | HAMMER2_XOP_FSSYNC |
 		    HAMMER2_XOP_VOLHDR);
 		hammer2_inode_unlock(ip); /* unlock+drop */
@@ -1964,6 +1987,18 @@ restart:
 	debug_hprintf("FILESYSTEM SYNC STAGE 2 DONE\n");
 
 	hammer2_bioq_sync(pmp);
+
+	/*
+	 * Sync historically reports success even after an inode error.
+	 * Do not treat such a sync as proof that a discard is safe.
+	 */
+	if (failed) {
+		for (i = 0; i < HAMMER2_MAXCLUSTER; ++i) {
+			if (pmp->pfs_hmps[i])
+				atomic_store_rel_int(
+				    &pmp->pfs_hmps[i]->discard_unsafe, 1);
+		}
+	}
 
 	error = 0; /* XXX */
 	hammer2_trans_done(pmp, HAMMER2_TRANS_ISFLUSH);

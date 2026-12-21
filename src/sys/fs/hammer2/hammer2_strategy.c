@@ -340,7 +340,7 @@ hammer2_xop_strategy_write(hammer2_xop_t *arg, void *scratch, int clindex)
 
 	lblksize = hammer2_calc_logical(ip, lbase, &lbase, NULL);
 	pblksize = hammer2_calc_physical(ip, lbase);
-	KKASSERT(lblksize <= MAXPHYS);
+	KKASSERT((u_long)lblksize <= maxphys);
 	bcopy(bp->b_data, bio_data, lblksize);
 	bp = NULL; /* safety, illegal to access after unlock */
 
@@ -1100,6 +1100,12 @@ hammer2_dedup_lookup(hammer2_dev_t *hmp, char **datap, int pblksize)
 			if ((dio->dedup_alloc & mask) == mask &&
 			    (dio->dedup_valid & mask) == mask &&
 			    bcmp(data, dtmp, pblksize) == 0) {
+				/*
+				 * This reference escapes the DIO lock before
+				 * freemap_adjust() claims it.  Turning dedup
+				 * off cannot revoke an outstanding hit.
+				 */
+				atomic_store_rel_int(&hmp->discard_unsafe, 1);
 				hammer2_mtx_unlock(&dio->lock);
 				hammer2_io_putblk(&dio);
 				*datap = NULL;

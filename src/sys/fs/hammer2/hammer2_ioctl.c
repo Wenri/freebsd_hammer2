@@ -40,6 +40,7 @@
 #include "hammer2_mount.h"
 
 #include <sys/filio.h>
+#include <sys/priv.h>
 
 #include <geom/geom.h>
 
@@ -681,10 +682,13 @@ hammer2_ioctl_emerg_mode(hammer2_inode_t *ip, u_int mode)
 		hmp = pmp->pfs_hmps[i];
 		if (hmp == NULL)
 			continue;
-		if (mode)
+		if (mode) {
+			/* In-place writes can invalidate a bulkfree snapshot. */
+			atomic_store_rel_int(&hmp->discard_unsafe, 1);
 			atomic_set_int(&hmp->hflags, HMNT2_EMERG);
-		else
+		} else {
 			atomic_clear_int(&hmp->hflags, HMNT2_EMERG);
+		}
 	}
 
 	return (0);
@@ -705,24 +709,32 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
 	hammer2_dev_t *hmp;
 	hammer2_pfs_t *pmp;
 	hammer2_chain_t *vchain;
+	struct mount *mp = ip->pmp->mp;
+	int busy, discard = 0;
 	int error = 0, didsnap, etmp, i;
 
-	ip = ip->pmp->iroot;
-
-	hmp = ip->pmp->pfs_hmps[0];
-	if (hmp == NULL)
-		return (EINVAL);
 	if (bfi == NULL)
 		return (EINVAL);
 
-	if (hammer2_is_rdonly(ip->pmp->mp))
+	if (hammer2_is_rdonly(mp))
 		return (EROFS);
+	busy = hammer2_discard == 1 && !ip->pmp->rdonly &&
+	    priv_check(curthread, PRIV_VFS_MOUNT_PERM) == 0;
+	if (busy && vfs_busy(mp, MBF_NOWAIT))
+		return (EBUSY);
+	hmp = ip->pmp->pfs_hmps[0];
+	if (hmp == NULL) {
+		error = EINVAL;
+		goto out;
+	}
 
 	/*
 	 * Bulkfree has to be serialized to guarantee at least one sync
 	 * inbetween bulkfrees.
 	 */
 	hammer2_lk_ex(&hmp->bflk);
+	if (busy)
+		hammer2_lk_ex(&hmp->bulklk);	/* PFS snapshot publication */
 
 	/* Sync all mounts related to the media. */
 	hammer2_lk_ex(&hammer2_mntlk);
@@ -752,7 +764,14 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
 		hammer2_chain_ref(vchain);
 		didsnap = 0;
 	} else {
+		/* Do not copy volsync halfway through a header write. */
+		if (busy) {
+			hammer2_trans_init(hmp->spmp, HAMMER2_TRANS_ISFLUSH);
+			discard = hammer2_discard_prepare(hmp, mp);
+		}
 		vchain = hammer2_chain_bulksnap(hmp);
+		if (busy)
+			hammer2_trans_done(hmp->spmp, HAMMER2_TRANS_ISFLUSH);
 		didsnap = 1;
 	}
 
@@ -766,7 +785,7 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
 	 */
 	if (didsnap == 0)
 		hammer2_trans_init(hmp->spmp, HAMMER2_TRANS_ISFLUSH);
-	error = hammer2_bulkfree_pass(hmp, vchain, bfi);
+	error = hammer2_bulkfree_pass(hmp, vchain, bfi, discard ? mp : NULL);
 	if (didsnap) {
 		hammer2_chain_bulkdrop(vchain);
 	} else {
@@ -777,7 +796,12 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
 	error = hammer2_error_to_errno(error);
 
 failed:
+	if (busy)
+		hammer2_lk_unlock(&hmp->bulklk);
 	hammer2_lk_unlock(&hmp->bflk);
+out:
+	if (busy)
+		vfs_unbusy(mp);
 	return (error);
 }
 

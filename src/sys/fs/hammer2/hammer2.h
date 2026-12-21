@@ -830,6 +830,7 @@ struct hammer2_dev {
 	hammer2_off_t		total_size;	/* total size of volumes */
 	uint32_t		hflags;		/* HMNT2 flags applicable to device */
 	int			rdonly;		/* read-only mount */
+	u_int			discard_unsafe;	/* sticky until device unmount */
 	int			mount_count;	/* number of actively mounted PFSs */
 	int			nvolumes;	/* total number of volumes */
 	int			volhdrno;	/* last volhdrno written */
@@ -919,6 +920,13 @@ extern int hammer2_count_chain_modified;
 extern int hammer2_count_dio_allocated;
 extern int hammer2_dio_limit;
 extern int hammer2_bulkfree_tps;
+extern int hammer2_discard;
+extern int hammer2_discard_batch;
+extern int hammer2_discard_rate;
+extern uint64_t hammer2_discard_blocks;
+extern uint64_t hammer2_discard_cmds;
+extern uint64_t hammer2_discard_errors;
+extern uint64_t hammer2_discard_skipped;
 extern int hammer2_limit_scan_depth;
 extern int hammer2_limit_saved_chains;
 extern int hammer2_always_compress;
@@ -962,7 +970,14 @@ int hammer2_xop_collect(hammer2_xop_head_t *, int);
 void hammer2_bulkfree_init(hammer2_dev_t *);
 void hammer2_bulkfree_uninit(hammer2_dev_t *);
 int hammer2_bulkfree_pass(hammer2_dev_t *, hammer2_chain_t *,
-    struct hammer2_ioc_bulkfree *);
+    struct hammer2_ioc_bulkfree *, struct mount *);
+
+/* hammer2_discard.c */
+int hammer2_discard_prepare(hammer2_dev_t *, struct mount *);
+uint64_t hammer2_discard_mask(const hammer2_bmap_data_t *,
+    const hammer2_bmap_data_t *);
+void hammer2_discard_window(hammer2_dev_t *, struct mount *, hammer2_off_t,
+    hammer2_off_t, const uint64_t *);
 
 /* hammer2_chain.c */
 int hammer2_chain_cmp(const hammer2_chain_t *, const hammer2_chain_t *);

@@ -30,7 +30,7 @@
 .\" OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd October 25, 2024
+.Dd December 21, 2026
 .Dt HAMMER2 8
 .Os
 .Sh NAME
@@ -510,6 +510,17 @@ the freemap.
 The amount of memory used may be overridden with the
 .Op Fl m Ar mem
 option.
+.Pp
+With
+.Va vfs.hammer2.discard
+enabled, a privileged pass can send TRIM or UNMAP requests to the
+underlying GEOM providers as it reclaims space.
+The first pass stages unreferenced allocations.
+The next pass checks them again, including references from snapshots.
+Only whole 64 KiB buffers whose four 16 KiB units all move from staged
+to free together qualify.
+Previously free space and partially reclaimed buffers are skipped.
+The filesystem can reuse space even if the device declines the request.
 .\" ==== printinode ====
 .It Cm printinode Ar path
 Dump inode.
@@ -520,7 +531,7 @@ Unsupported unless HAMMER2_INVARIANTS is enabled.
 .El
 .Sh SYSCTLS
 .Bl -tag -width indent
-.It Va vfs.hammer2.dedup_enable "(default on)"
+.It Va vfs.hammer2.dedup_enable "(default off)"
 Enables live de-duplication.
 Any recently read data that is on-media
 (already synchronized to media) is tested against pending writes for
@@ -550,6 +561,38 @@ Set bulkfree's maximum scan rate.
 This is primarily intended to limit
 I/O utilization on SSDs and CPU utilization when the meta-data is mostly
 cached in memory.
+.It Va vfs.hammer2.discard "(default 0)"
+Set to 1 to enable optional discard during
+.Cm bulkfree
+and
+.Cm cleanup
+on all mounted HAMMER2 devices.
+The caller needs the privilege to override device permissions at mount.
+The provider must advertise delete support.
+Discard may reveal allocation patterns on encrypted media and reduce the
+chance of recovering deleted files.
+.Pp
+Discard is suppressed on read-only mounts, during live-topology recovery,
+when live deduplication is enabled, and for scans with errors.
+A deduplication hit, emergency mode, or a detected recovery or sync failure
+inhibits discard until all PFSs on the device have been unmounted.
+Turning the switch off stops further requests after an in-flight
+request completes.
+.It Va vfs.hammer2.discard_batch "(default 256)"
+Maximum number of contiguous 64 KiB blocks per request, clamped to
+the range 1 to 256.
+Requests stay within a single provider and a single 1 GiB freemap leaf.
+.It Va vfs.hammer2.discard_rate "(default 2048)"
+Limit the rate per bulkfree pass in 64 KiB blocks per second.
+Set to 0 for no delay.
+.It Va vfs.hammer2.discard_blocks
+.It Va vfs.hammer2.discard_cmds
+Read-only totals of successfully discarded 64 KiB blocks and completed
+delete requests across all devices since module load.
+.It Va vfs.hammer2.discard_errors
+.It Va vfs.hammer2.discard_skipped
+Read-only totals of discard errors and candidate blocks skipped.
+A busy buffer or a reallocation can cause the entire batch to be skipped.
 .El
 .Sh EXIT STATUS
 .Ex -std
